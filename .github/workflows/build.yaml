@@ -32,7 +32,7 @@ jobs:
             ~/.cargo/env/
             ~/.rustup/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/mise.lock', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('mise.toml', 'mise.lock', 'Cargo.lock') }}
       - name: Install Mise
         uses: jdx/mise-action@v5
         with:
@@ -64,7 +64,7 @@ jobs:
             ~/.cargo/env/
             ~/.rustup/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/mise.lock', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('mise.toml', 'mise.lock', 'Cargo.lock') }}
       - name: Install Mise
         uses: jdx/mise-action@v5
         with:
@@ -106,11 +106,6 @@ jobs:
             type=ref,event=tag
             type=ref,event=pr
             type=sha
-
-      - name: Install Mise
-        uses: jdx/mise-action@v5
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push
         uses: docker/build-push-action@v7
