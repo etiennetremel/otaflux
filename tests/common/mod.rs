@@ -13,11 +13,20 @@ use otaflux::firmware_manager::FirmwareManager;
 use otaflux::notifier::Notifier;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn sha256_digest(bytes: &[u8]) -> String {
+    let mut digest = String::from("sha256:");
+    for byte in Sha256::digest(bytes) {
+        write!(digest, "{byte:02x}").expect("write digest to string");
+    }
+    digest
+}
 
 /// Represents a firmware artifact for testing.
 #[derive(Clone)]
@@ -30,15 +39,11 @@ pub struct TestFirmware {
 
 impl TestFirmware {
     pub fn new(device_id: &str, tag: &str, bytes: &[u8]) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        let digest = format!("sha256:{:x}", hasher.finalize());
-
         Self {
             device_id: device_id.to_string(),
             tag: tag.to_string(),
             bytes: bytes.to_vec(),
-            digest,
+            digest: sha256_digest(bytes),
         }
     }
 }
@@ -85,9 +90,7 @@ impl MockRegistryBuilder {
         });
 
         let manifest_bytes = serde_json::to_vec(&manifest).expect("serialize manifest");
-        let mut manifest_hasher = Sha256::new();
-        manifest_hasher.update(&manifest_bytes);
-        let manifest_digest = format!("sha256:{:x}", manifest_hasher.finalize());
+        let manifest_digest = sha256_digest(&manifest_bytes);
 
         Mock::given(method("GET"))
             .and(path(format!(
@@ -147,9 +150,7 @@ impl MockRegistryBuilder {
         });
 
         let manifest_bytes = serde_json::to_vec(&manifest).expect("serialize manifest");
-        let mut manifest_hasher = Sha256::new();
-        manifest_hasher.update(&manifest_bytes);
-        let manifest_digest = format!("sha256:{:x}", manifest_hasher.finalize());
+        let manifest_digest = sha256_digest(&manifest_bytes);
 
         Mock::given(method("GET"))
             .and(path(format!(
