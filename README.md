@@ -99,8 +99,11 @@ This project uses [mise](https://mise.jdx.dev/) to manage development tools.
 After [installing mise](https://mise.jdx.dev/getting-started.html):
 
 ```bash
-mise install
+mise install --locked
 ```
+
+When changing tool versions in `mise.toml`, run `mise lock` and commit both files.
+The Docker build also takes its Rust version from `mise.lock`.
 
 ### Development
 

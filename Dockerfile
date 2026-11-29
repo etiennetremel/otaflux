@@ -1,5 +1,11 @@
 FROM ghcr.io/rust-cross/rust-musl-cross:x86_64-musl AS builder
 WORKDIR /usr/src/app
+COPY mise.lock ./
+# shortcut: reads one Rust entry in mise's generated layout; use a TOML parser if the layout or tool selection changes.
+RUN rust_version="$(awk '/^\[\[tools\.rust\]\]$/ { rust = 1; next } rust && /^version = "[0-9]+\.[0-9]+\.[0-9]+"$/ { split($0, fields, "\""); print fields[2]; exit } /^\[/ { rust = 0 }' mise.lock)" && \
+  test -n "$rust_version" && \
+  rustup toolchain install "$rust_version" --profile minimal --target x86_64-unknown-linux-musl && \
+  rustup default "$rust_version"
 COPY Cargo.toml Cargo.lock ./
 RUN \
   --mount=type=cache,target=/usr/local/cargo/bin,sharing=locked \
