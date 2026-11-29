@@ -6,12 +6,14 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use otaflux::api::router::api_router;
+use otaflux::firmware_manager::FirmwareManager;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
 use tower::ServiceExt;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use common::{body_to_bytes, create_app, init_tracing, MockRegistryBuilder, TestFirmware};
 
@@ -86,7 +88,7 @@ async fn test_firmware_cache_hit() {
     let fm = registry.firmware_manager();
 
     // First request - should fetch from registry
-    let app1 = api_router(Arc::clone(&fm), None);
+    let app1 = create_app(Arc::clone(&fm));
     let request1 = Request::builder()
         .uri("/firmware?device=device-cache")
         .method("GET")
@@ -99,7 +101,7 @@ async fn test_firmware_cache_hit() {
     assert_eq!(body1, firmware.bytes);
 
     // Second request - should hit cache (same firmware manager)
-    let app2 = api_router(Arc::clone(&fm), None);
+    let app2 = create_app(Arc::clone(&fm));
     let request2 = Request::builder()
         .uri("/firmware?device=device-cache")
         .method("GET")
@@ -113,6 +115,20 @@ async fn test_firmware_cache_hit() {
 
     // Both should return the same data
     assert_eq!(body1, body2, "Cached response should match original");
+    assert_eq!(
+        registry
+            .request_count("/v2/device-cache/manifests/1.0.0")
+            .await,
+        2,
+        "Read the mutable tag exactly once per refresh"
+    );
+    assert_eq!(
+        registry
+            .request_count(&format!("/v2/device-cache/blobs/{}", firmware.digest))
+            .await,
+        1,
+        "Reuse the cached blob if the manifest digest matches"
+    );
 }
 
 /// Concurrent requests for the same device should trigger only one registry fetch.
@@ -168,4 +184,180 @@ async fn test_thundering_herd_protection() {
         actual_fetches, 1,
         "Blob endpoint should be called exactly once, but was called {actual_fetches} times"
     );
+    assert_eq!(registry.request_count("/v2/device-herd/tags/list").await, 1);
+}
+
+#[tokio::test]
+async fn cancelled_request_does_not_block_waiters() {
+    let blob_fetch_count = Arc::new(AtomicUsize::new(0));
+    let registry = MockRegistryBuilder::new()
+        .await
+        .with_firmware_delayed(
+            TestFirmware::new("device", "1.0.0", b"firmware"),
+            Duration::from_millis(500),
+            Arc::clone(&blob_fetch_count),
+        )
+        .await
+        .build()
+        .await;
+    let fm = registry.firmware_manager();
+    let first = tokio::spawn({
+        let fm = Arc::clone(&fm);
+        async move { fm.get_firmware("device").await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while blob_fetch_count.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("initial request reached the blob fetch");
+    first.abort();
+    assert!(first.await.expect_err("request cancelled").is_cancelled());
+
+    let firmware = tokio::time::timeout(Duration::from_secs(3), fm.get_firmware("device"))
+        .await
+        .expect("next request must not hang")
+        .expect("next request must get firmware");
+    assert_eq!(firmware.binary.as_ref(), b"firmware");
+    assert_eq!(blob_fetch_count.load(Ordering::SeqCst), 1);
+}
+
+/// A refresh must not reuse a fetch that listed tags before the registry changed.
+#[tokio::test]
+async fn refresh_does_not_join_stale_in_flight_fetch() {
+    let newest = TestFirmware::new("device", "2.0.0", b"new");
+    let registry = MockRegistryBuilder::new()
+        .await
+        .with_firmware(TestFirmware::new("device", "1.0.0", b"old"))
+        .await
+        .with_firmware(newest.clone())
+        .await
+        .build()
+        .await;
+    // The first tag listing is slow and predates the 2.0.0 push.
+    Mock::given(method("GET"))
+        .and(path("/v2/device/tags/list"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"name": "device", "tags": ["1.0.0"]}))
+                .set_delay(Duration::from_millis(500)),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(registry.server())
+        .await;
+    let fm = registry.firmware_manager();
+
+    let stale = tokio::spawn({
+        let fm = Arc::clone(&fm);
+        async move { fm.get_firmware("device").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while registry.request_count("/v2/device/tags/list").await == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("first fetch listed tags");
+
+    let fresh = fm.refresh_firmware("device").await.unwrap();
+    assert_eq!(fresh.version.to_string(), "2.0.0");
+    assert_eq!(stale.await.unwrap().unwrap().version.to_string(), "1.0.0");
+    let cached = fm.get_firmware("device").await.unwrap();
+    assert!(Arc::ptr_eq(&fresh, &cached));
+    assert_eq!(
+        registry
+            .request_count(&format!("/v2/device/blobs/{}", newest.digest))
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn equal_versions_prefer_unprefixed_tag() {
+    for tags in [["v1.0.0", "1.0.0"], ["1.0.0", "v1.0.0"]] {
+        let registry = MockRegistryBuilder::new()
+            .await
+            .with_firmware(TestFirmware::new("device", tags[0], tags[0].as_bytes()))
+            .await
+            .with_firmware(TestFirmware::new("device", tags[1], tags[1].as_bytes()))
+            .await
+            .build()
+            .await;
+        let firmware = registry
+            .firmware_manager()
+            .get_firmware("device")
+            .await
+            .unwrap();
+        assert_eq!(firmware.binary.as_ref(), b"1.0.0", "tag order {tags:?}");
+    }
+}
+
+#[tokio::test]
+async fn image_index_resolves_child_manifest_by_digest() {
+    let registry = MockRegistryBuilder::new()
+        .await
+        .with_indexed_firmware(TestFirmware::new("indexed", "1.0.0", b"indexed firmware"))
+        .await
+        .build()
+        .await;
+
+    let firmware = registry
+        .firmware_manager()
+        .get_firmware("indexed")
+        .await
+        .unwrap();
+    assert_eq!(firmware.binary.as_ref(), b"indexed firmware");
+}
+
+#[tokio::test]
+async fn registry_failures_return_bad_gateway_for_both_endpoints() {
+    let registry = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&registry)
+        .await;
+    for (device, status) in [("offline", 503), ("unauthorized", 401)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/test/{device}/tags/list")))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(2)
+            .mount(&registry)
+            .await;
+    }
+    let fm = FirmwareManager::new(
+        registry.uri(),
+        "user".into(),
+        "pass".into(),
+        true,
+        "test/",
+        None,
+    )
+    .expect("HTTP registry URL with scheme and repository prefix");
+    let app = create_app(Arc::new(fm));
+
+    for endpoint in ["version", "firmware"] {
+        for device in ["offline", "unauthorized"] {
+            let request = Request::builder()
+                .uri(format!("/{endpoint}?device={device}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        }
+    }
+}
+
+#[test]
+fn registry_address_is_validated_at_startup() {
+    let manager =
+        |url| FirmwareManager::new(url, String::new(), String::new(), false, "test", None);
+    assert!(manager("https://registry.example.com:8443/").is_ok());
+    let error = manager("http://registry.example.com").err().unwrap();
+    assert!(error.to_string().contains("--registry-insecure"), "{error}");
+    assert!(manager("https://registry.example.com/another-prefix").is_err());
+    assert!(manager("https://registry.example.com:bad").is_err());
 }

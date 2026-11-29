@@ -117,7 +117,7 @@ sequenceDiagram
     alt Signature valid
         OtaFlux-->>Device: Version info
     else Signature invalid
-        OtaFlux-->>Device: 500 Error
+        OtaFlux-->>Device: 502 Bad Gateway
     end
 ```
 

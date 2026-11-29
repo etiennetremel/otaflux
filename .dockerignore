@@ -1,6 +1,5 @@
-tests/
-docs/
-deploy/
-.github/
-.git/
-target/
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**

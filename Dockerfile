@@ -11,7 +11,7 @@ RUN \
   echo "" > src/lib.rs && \
   cargo build --target x86_64-unknown-linux-musl --release --locked && \
   rm -rf src/
-COPY . ./
+COPY src/ ./src/
 RUN \
   --mount=type=cache,target=/usr/local/cargo/bin,sharing=locked \
   --mount=type=cache,target=/usr/local/cargo/registry/index,sharing=locked \

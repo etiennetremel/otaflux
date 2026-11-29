@@ -14,10 +14,13 @@ spec:
       {{- include "otaflux.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
       annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        checksum/cosign-pub-key: {{ include (print $.Template.BasePath "/secret-cosign-pub-key.yaml") . | sha256sum }}
+        checksum/mqtt-tls: {{ include (print $.Template.BasePath "/secret-mqtt-tls.yaml") . | sha256sum }}
+        {{- with (omit (.Values.podAnnotations | default dict) "checksum/secret" "checksum/cosign-pub-key" "checksum/mqtt-tls") }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
       labels:
         {{- include "otaflux.labels" . | nindent 8 }}
         {{- with .Values.podLabels }}
@@ -29,6 +32,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "otaflux.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.podSecurityContext }}
       securityContext:
         {{- toYaml . | nindent 8 }}
@@ -47,10 +51,10 @@ spec:
                 name: {{ include "otaflux.fullname" . }}
           ports:
             - name: http
-              containerPort: 8080
+              containerPort: {{ .Values.otaflux.listenAddr | default "0.0.0.0:8080" | splitList ":" | last | int }}
               protocol: TCP
             - name: metrics
-              containerPort: 9090
+              containerPort: {{ .Values.otaflux.metricsListenAddr | default "0.0.0.0:9090" | splitList ":" | last | int }}
               protocol: TCP
           {{- with .Values.livenessProbe }}
           livenessProbe:

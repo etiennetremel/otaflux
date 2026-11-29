@@ -24,6 +24,9 @@ const MQTT_INITIAL_BACKOFF_MS: u64 = 100;
 /// Maximum backoff delay for MQTT reconnection attempts (in milliseconds).
 /// Caps the exponential growth to prevent excessively long waits.
 const MQTT_MAX_BACKOFF_MS: u64 = 30_000;
+/// Maximum time to drain HTTP requests and accepted webhooks after a shutdown signal.
+/// With the 2s MQTT flush this stays below Kubernetes' default 30s termination grace period.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Parser, Debug)]
 #[clap(author, version, about, long_about = None)]
@@ -47,7 +50,7 @@ pub struct Cli {
     /// Path to MQTT client key file
     #[clap(long, env)]
     pub mqtt_client_key_path: Option<String>,
-    #[clap(long, env, value_parser = normalize_repository_prefix)]
+    #[clap(long, env)]
     pub repository_prefix: String,
     #[clap(long, env)]
     pub registry_username: String,
@@ -65,12 +68,10 @@ pub struct Cli {
     log_level: LevelFilter,
     #[clap(long, env, default_value_t = DEFAULT_CACHE_SIZE)]
     pub cache_size: usize,
-}
-
-#[allow(clippy::unnecessary_wraps)]
-fn normalize_repository_prefix(val: &str) -> Result<String, String> {
-    let trimmed = val.strip_suffix('/').unwrap_or(val);
-    Ok(trimmed.to_string())
+    /// Value webhook senders must send in the `Authorization` header (e.g. Harbor's
+    /// "Auth Header"). Webhooks are unauthenticated when unset.
+    #[clap(long, env, hide_env_values = true)]
+    pub webhook_secret: Option<String>,
 }
 
 /// Runs the `OtaFlux` server with the provided CLI configuration.
@@ -94,7 +95,7 @@ fn normalize_repository_prefix(val: &str) -> Result<String, String> {
 ///
 /// # Panics
 ///
-/// Panics if the Ctrl+C signal handler fails to register.
+/// Panics if the Ctrl+C or SIGTERM signal handler fails to register.
 #[allow(clippy::too_many_lines)]
 pub async fn run(cli: Cli) -> Result<()> {
     // Initialize logging
@@ -109,10 +110,8 @@ pub async fn run(cli: Cli) -> Result<()> {
     let ctrl_c_listener_task = tokio::spawn({
         let cancel_token_clone = cancel_token.clone();
         async move {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("Failed to listen for Ctrl+C signal");
-            info!("Ctrl+C received, proceeding with graceful shutdown...");
+            let signal = shutdown_signal().await;
+            info!("{signal} received, proceeding with graceful shutdown...");
             cancel_token_clone.cancel();
         }
     });
@@ -135,11 +134,17 @@ pub async fn run(cli: Cli) -> Result<()> {
 
     let fm = Arc::clone(&firmware_manager);
 
+    if cli.webhook_secret.as_deref().is_none_or(str::is_empty) {
+        warn!("WEBHOOK_SECRET is not set: /webhooks/harbor accepts unauthenticated requests");
+    }
+
     let main_server_cancel_token = cancel_token.clone();
     let metrics_server_cancel_token = cancel_token.clone();
 
     // MQTT notifier setup
     let mut notifier: Option<Notifier> = None;
+    let mut mqtt_task = None;
+    let mqtt_cancel_token = CancellationToken::new();
     if let Some(mqtt_url) = cli.mqtt_url {
         // Build TLS config if CA certificate path is provided
         let tls_config = if let Some(ca_path) = &cli.mqtt_ca_cert_path {
@@ -183,9 +188,9 @@ pub async fn run(cli: Cli) -> Result<()> {
         ) {
             Ok((n, mut eventloop)) => {
                 notifier = Some(n);
-                let mqtt_cancel_token = cancel_token.clone();
-                tokio::spawn(async move {
-                    use rumqttc::{Event, Packet};
+                let mqtt_cancel_token = mqtt_cancel_token.clone();
+                mqtt_task = Some(tokio::spawn(async move {
+                    use rumqttc::{Event, Outgoing, Packet};
                     let mut consecutive_errors: u32 = 0;
                     loop {
                         tokio::select! {
@@ -204,6 +209,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                                         }
                                         consecutive_errors = 0;
                                     }
+                                    Ok(Event::Outgoing(Outgoing::Disconnect)) => break,
                                     Ok(_) => {}
                                     Err(e) => {
                                         consecutive_errors = consecutive_errors.saturating_add(1);
@@ -235,7 +241,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                             }
                         }
                     }
-                });
+                }));
             }
             Err(e) => {
                 error!("Failed to initialize notifier: {:?}", e);
@@ -244,40 +250,111 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
     }
 
-    tokio::try_join!(
-        start_main_server(
-            &cli.listen_addr,
-            Arc::clone(&fm),
-            notifier,
-            main_server_cancel_token
-        ),
-        start_metrics_server(&cli.metrics_listen_addr, metrics_server_cancel_token),
-    )?;
+    let mqtt_shutdown = notifier.clone();
+    let servers = tokio::select! {
+        result = async {
+            tokio::try_join!(
+                start_main_server(
+                    &cli.listen_addr,
+                    Arc::clone(&fm),
+                    notifier,
+                    cli.webhook_secret,
+                    main_server_cancel_token,
+                ),
+                start_metrics_server(&cli.metrics_listen_addr, metrics_server_cancel_token),
+            )
+        } => result.map(|_| true),
+        () = async {
+            cancel_token.cancelled().await;
+            tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT).await;
+        } => {
+            warn!(
+                timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                "Shutdown drain timed out; remaining HTTP requests and webhook jobs dropped"
+            );
+            Ok(false)
+        }
+    };
+    // Keep MQTT polling while the worker drains. MQTT sends queued publishes
+    // before this disconnect request; don't wait indefinitely for a failed broker.
+    if let (Some(notifier), Some(mut task)) = (mqtt_shutdown, mqtt_task) {
+        if servers.is_ok() {
+            let flushed = tokio::time::timeout(Duration::from_secs(2), async {
+                notifier.disconnect().await.is_ok() && (&mut task).await.is_ok()
+            })
+            .await;
+            if !matches!(flushed, Ok(true)) {
+                warn!("MQTT did not finish draining before shutdown");
+            }
+        }
+        mqtt_cancel_token.cancel();
+        if !task.is_finished() {
+            let _ = task.await;
+        }
+    }
+    let drained = servers?;
 
     // Waits for signal before exiting gracefully
     ctrl_c_listener_task.await?;
 
-    info!("All services shut down gracefully.");
+    if drained {
+        info!("All services shut down gracefully.");
+    } else {
+        info!("Shutdown complete; drain deadline exceeded.");
+    }
 
     Ok(())
+}
+
+/// Waits for Ctrl+C (SIGINT) or, on Unix, SIGTERM (sent by Kubernetes and `podman stop`).
+async fn shutdown_signal() -> &'static str {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("Failed to listen for Ctrl+C signal");
+    };
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("Failed to listen for SIGTERM");
+        tokio::select! {
+            () = ctrl_c => "Ctrl+C",
+            _ = terminate.recv() => "SIGTERM",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ctrl_c.await;
+        "Ctrl+C"
+    }
 }
 
 async fn start_main_server(
     listen_address: &str,
     firmware_manager: Arc<FirmwareManager>,
     notifier: Option<Notifier>,
+    webhook_secret: Option<String>,
     cancel_token: CancellationToken,
 ) -> Result<()> {
     let listener = TcpListener::bind(listen_address).await?;
     info!("OtaFlux listening on {}", listener.local_addr()?);
 
-    let shutdown_future = async move {
-        cancel_token.cancelled().await;
-    };
-
-    axum::serve(listener, api_router(firmware_manager, notifier))
-        .with_graceful_shutdown(shutdown_future) // Pass the 'static future
-        .await?;
+    let (router, worker) = api_router(
+        firmware_manager,
+        notifier,
+        webhook_secret,
+        cancel_token.clone(),
+    );
+    let (server, ()) = tokio::join!(
+        async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(cancel_token.cancelled_owned())
+                .await
+        },
+        worker,
+    );
+    server?;
     info!("Main server shut down gracefully");
     Ok(())
 }

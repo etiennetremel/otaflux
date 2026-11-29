@@ -1,13 +1,14 @@
 use axum::{
     extract::{Json, State},
-    http::StatusCode,
+    http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
 };
 use serde::Deserialize;
 use serde::Serialize;
+use std::time::Duration;
 use tracing::{info, instrument, warn};
 
-use crate::api::router::AppState;
+use crate::{api::router::AppState, firmware_manager::FirmwareManager, notifier::Notifier};
 
 #[derive(Debug, Deserialize)]
 pub struct HarborWebhookPayload {
@@ -46,11 +47,32 @@ pub struct FirmwarePayload {
     size: usize,
 }
 
-#[instrument(skip(app, payload), fields(event_type = %payload.event_type, operator = %payload.operator))]
+/// Compares secrets without short-circuiting on the first differing byte.
+fn secret_matches(provided: &[u8], expected: &[u8]) -> bool {
+    provided.len() == expected.len()
+        && provided
+            .iter()
+            .zip(expected)
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+#[instrument(skip(app, headers, payload), fields(event_type = %payload.event_type, operator = %payload.operator))]
 pub async fn harbor_webhook_handler(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<HarborWebhookPayload>,
 ) -> impl IntoResponse {
+    if let Some(secret) = &app.webhook_secret {
+        let provided = headers
+            .get(AUTHORIZATION)
+            .map_or(&[][..], HeaderValue::as_bytes);
+        if !secret_matches(provided, secret.as_bytes()) {
+            warn!("Rejected Harbor webhook with missing or invalid Authorization header");
+            return StatusCode::UNAUTHORIZED;
+        }
+    }
+
     info!("Received Harbor webhook");
 
     if payload.event_type != "PUSH_ARTIFACT" {
@@ -58,66 +80,58 @@ pub async fn harbor_webhook_handler(
         return StatusCode::OK;
     }
 
-    let device_id = &payload.event_data.repository.name;
-
-    for resource in &payload.event_data.resources {
-        info!(
-            device_id = %device_id,
-            tag = %resource.tag,
-            "Processing PUSH_ARTIFACT event"
-        );
-
-        match app.firmware_manager.get_firmware(device_id).await {
-            Ok(fw) => {
-                let payload_data = FirmwarePayload {
-                    version: fw.version.to_string(),
-                    size: fw.size,
-                };
-
-                match serde_json::to_vec(&payload_data) {
-                    Ok(payload_bytes) => {
-                        if let Some(notifier) = &app.notifier {
-                            match notifier.publish(device_id.clone(), payload_bytes).await {
-                                Ok(()) => {
-                                    info!(
-                                        device_id = %device_id,
-                                        tag = %resource.tag,
-                                        "Published firmware notification"
-                                    );
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        device_id = %device_id,
-                                        tag = %resource.tag,
-                                        error = ?e,
-                                        "Failed to publish MQTT notification"
-                                    );
-                                }
-                            }
-                        } else {
-                            warn!("No notifier configured, skipping MQTT notification");
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            device_id = %device_id,
-                            tag = %resource.tag,
-                            error = ?e,
-                            "Failed to serialize firmware payload"
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(
-                    device_id = %device_id,
-                    tag = %resource.tag,
-                    error = ?e,
-                    "Failed to get firmware"
-                );
-            }
-        }
+    if payload.event_data.resources.is_empty() {
+        return StatusCode::OK;
     }
 
-    StatusCode::OK
+    // Acknowledge only after admitting the job, without waiting for the registry.
+    if app
+        .webhook_jobs
+        .try_send(payload.event_data.repository.name)
+        .is_ok()
+    {
+        StatusCode::OK
+    } else {
+        warn!("Harbor webhook queue is unavailable");
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+pub(crate) async fn process_push(
+    manager: &FirmwareManager,
+    notifier: Option<&Notifier>,
+    device_id: String,
+) {
+    let fw = match manager.refresh_firmware(&device_id).await {
+        Ok(fw) => fw,
+        Err(error) => {
+            warn!(device_id, error = ?error, "Failed to get firmware");
+            return;
+        }
+    };
+
+    let Some(notifier) = notifier else {
+        return;
+    };
+    let payload_data = FirmwarePayload {
+        version: fw.version.to_string(),
+        size: fw.size,
+    };
+    match serde_json::to_vec(&payload_data) {
+        Ok(bytes) => {
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                notifier.publish(device_id.clone(), bytes),
+            )
+            .await
+            {
+                Ok(Ok(())) => info!(device_id, "Queued firmware notification"),
+                Ok(Err(error)) => {
+                    warn!(device_id, error = ?error, "Failed to queue MQTT notification");
+                }
+                Err(_) => warn!(device_id, "Timed out queuing MQTT notification"),
+            }
+        }
+        Err(error) => warn!(device_id, error = ?error, "Failed to serialize firmware payload"),
+    }
 }

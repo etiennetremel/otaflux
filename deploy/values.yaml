@@ -6,8 +6,11 @@
 otaflux:
   logLevel: info
   repositoryPrefix: my-project/
+  # Use an address reachable from the pod network for HTTP health probes.
   # listenAddr: "0.0.0.0:8080"
   # metricsListenAddr: "0.0.0.0:9090"
+  # Required Authorization header value for /webhooks/harbor (Harbor "Auth Header")
+  # webhookSecret: ""
 
   ## OCI Registry configuration
   registry:
@@ -81,6 +84,9 @@ podAnnotations: {}
 # This is for setting Kubernetes Labels to a Pod.
 # For more information checkout: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/
 podLabels: {}
+
+# OtaFlux drains accepted webhook jobs for up to 20s and flushes MQTT for up to 2s on SIGTERM.
+terminationGracePeriodSeconds: 30
 
 podSecurityContext: {}
 # fsGroup: 2000
