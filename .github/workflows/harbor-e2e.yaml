@@ -1,0 +1,16 @@
+name: Harbor E2E
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  harbor-webhook:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test artifact push through firmware download
+        run: bash tests/harbor/run.sh

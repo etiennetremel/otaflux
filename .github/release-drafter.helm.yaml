@@ -1,6 +1,11 @@
-_extends: /.github/release-drafter.base.yaml
+_extends:
+  from: /.github/release-drafter.base.yaml
+  strategy:
+    categories: append
 name-template: otaflux-helm-chart@v$RESOLVED_VERSION
 tag-template: otaflux-helm-chart@v$RESOLVED_VERSION
 tag-prefix: otaflux-helm-chart@v
-include-paths:
-  - deploy/
+categories:
+  - type: pre-include
+    when:
+      path: deploy/

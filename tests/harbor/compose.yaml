@@ -1,0 +1,34 @@
+services:
+  proxy:
+    ports: !reset []
+
+  otaflux:
+    build: ${OTAFLUX_ROOT:?}
+    environment:
+      REGISTRY_URL: http://proxy:8080
+      REGISTRY_INSECURE: "true"
+      REPOSITORY_PREFIX: firmware/
+      REGISTRY_USERNAME: admin
+      REGISTRY_PASSWORD: ${HARBOR_E2E_PASSWORD:?}
+      WEBHOOK_SECRET: ${HARBOR_E2E_SECRET:?}
+      MQTT_URL: mqtt://mqtt:1883?client_id=otaflux
+      MQTT_TOPIC: otaflux
+    networks: [harbor]
+
+  mqtt:
+    image: eclipse-mosquitto:2.0.22
+    command: [mosquitto, -c, /test.conf]
+    volumes:
+      - ${OTAFLUX_ROOT:?}/tests/harbor/mosquitto.conf:/test.conf:ro
+    networks: [harbor]
+
+  http:
+    image: curlimages/curl:8.17.0
+    networks: [harbor]
+
+  oras:
+    image: ghcr.io/oras-project/oras:v1.3.0@sha256:6ce045ce069a89934d6666b8b49f9c4c0145201bd6de6dbe2aee267814c55468
+    working_dir: /fixtures
+    volumes:
+      - ./fixtures:/fixtures:ro
+    networks: [harbor]

@@ -5,7 +5,6 @@ authors = ["Etienne Tremel <995474+etiennetremel@users.noreply.github.com>"]
 edition = "2021"
 license = "MIT"
 description = "An OTA (Over-the-Air) firmware update server that fetches, caches, and serves firmware binaries from OCI-compatible container registry."
-homepage = "https://github.com/etiennetremel/otaflux"
 repository = "https://github.com/etiennetremel/otaflux"
 
 [lib]

@@ -1,0 +1,23 @@
+# Test-only configuration for Harbor 2.15. Relative paths are resolved by Compose.
+_version: 2.15.0
+# Use the same address for the registry and its token endpoint.
+hostname: proxy
+http:
+  port: 8080
+harbor_admin_password: HarborE2E123 # Matches HARBOR_E2E_PASSWORD in run.sh.
+database:
+  password: root123
+data_volume: ./data
+jobservice:
+  max_job_workers: 10
+  job_loggers: [STD_OUTPUT, FILE]
+  logger_sweeper_duration: 1
+notification:
+  webhook_job_max_retry: 3
+  webhook_job_http_client_timeout: 3
+log:
+  level: info
+  local:
+    location: ./logs
+network:
+  allow_private_network_access: true # Harbor delivers to OtaFlux on the Compose network.
