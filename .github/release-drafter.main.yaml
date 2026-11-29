@@ -1,4 +1,4 @@
-_extends: otaflux:.github/release-drafter.base.yaml
+_extends: /.github/release-drafter.base.yaml
 name-template: v$RESOLVED_VERSION
 tag-template: v$RESOLVED_VERSION
 tag-prefix: v
