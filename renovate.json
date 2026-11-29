@@ -8,6 +8,12 @@
       "matchManagers": ["cargo"],
       "matchUpdateTypes": ["patch", "minor"],
       "groupName": "cargo (non-major)"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "separateMajorMinor": false,
+      "separateMinorPatch": false
     }
   ]
 }
