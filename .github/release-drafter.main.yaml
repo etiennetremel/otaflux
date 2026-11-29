@@ -1,9 +1,15 @@
-_extends: /.github/release-drafter.base.yaml
+_extends:
+  from: /.github/release-drafter.base.yaml
+  strategy:
+    categories: append
 name-template: v$RESOLVED_VERSION
 tag-template: v$RESOLVED_VERSION
 tag-prefix: v
-include-paths:
-  - src/
-  - Dockerfile
-  - Cargo.toml
-  - Cargo.lock
+categories:
+  - type: pre-include
+    when:
+      paths:
+        - src/
+        - Dockerfile
+        - Cargo.toml
+        - Cargo.lock
