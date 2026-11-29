@@ -1,45 +1,54 @@
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
-    response::IntoResponse,
+    http::{header::CONTENT_TYPE, StatusCode},
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use std::sync::Arc;
-use tracing::instrument;
+use tracing::{instrument, warn};
 
-use crate::firmware_manager::FirmwareManager;
+use crate::firmware_manager::{FirmwareError, FirmwareManager};
 
 #[derive(Deserialize)]
 pub struct DeviceParams {
     device: Option<String>,
 }
 
+fn firmware_error(device: &str, error: FirmwareError) -> Response {
+    match error {
+        FirmwareError::InvalidDevice => {
+            (StatusCode::BAD_REQUEST, "Invalid device identifier").into_response()
+        }
+        FirmwareError::NotFound => (
+            StatusCode::NOT_FOUND,
+            format!("No firmware for device '{device}'"),
+        )
+            .into_response(),
+        FirmwareError::Upstream(cause) => {
+            warn!(device, error = ?cause, "Failed to fetch firmware");
+            (StatusCode::BAD_GATEWAY, "Failed to fetch firmware").into_response()
+        }
+    }
+}
+
+const MISSING_DEVICE: (StatusCode, &str) = (
+    StatusCode::BAD_REQUEST,
+    "Missing required query parameter: 'device'",
+);
+
 /// Returns the firmware version, CRC32, and size for the specified device.
 #[instrument(skip(manager, params))]
 pub async fn version_handler(
     State(manager): State<Arc<FirmwareManager>>,
     Query(params): Query<DeviceParams>,
-) -> impl IntoResponse {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        axum::http::header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-
+) -> Response {
     let Some(device) = params.device.filter(|d| !d.is_empty()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            headers,
-            "Missing required query parameter: 'device'".to_string(),
-        );
+        return MISSING_DEVICE.into_response();
     };
 
-    if let Ok(fw) = manager.get_firmware(&device).await {
-        let body = format!("{}\n{}\n{}", fw.version, fw.crc, fw.size);
-        (StatusCode::OK, headers, body)
-    } else {
-        let body = format!("No firmware for device '{device}'");
-        (StatusCode::NOT_FOUND, headers, body)
+    match manager.get_firmware(&device).await {
+        Ok(fw) => format!("{}\n{}\n{}", fw.version, fw.crc, fw.size).into_response(),
+        Err(error) => firmware_error(&device, error),
     }
 }
 
@@ -48,37 +57,18 @@ pub async fn version_handler(
 pub async fn firmware_handler(
     State(manager): State<Arc<FirmwareManager>>,
     Query(params): Query<DeviceParams>,
-) -> impl IntoResponse {
-    let mut headers = HeaderMap::new();
-
+) -> Response {
     let Some(device) = params.device.filter(|d| !d.is_empty()) else {
-        headers.insert(
-            axum::http::header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
-        return (
-            StatusCode::BAD_REQUEST,
-            headers,
-            "Missing required query parameter: 'device'".into(),
-        );
+        return MISSING_DEVICE.into_response();
     };
 
-    if let Ok(fw) = manager.get_firmware(&device).await {
-        headers.insert(
-            axum::http::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        );
-        (StatusCode::OK, headers, fw.binary.clone())
-    } else {
-        headers.insert(
-            axum::http::header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
-        (
-            StatusCode::NOT_FOUND,
-            headers,
-            format!("No firmware for device '{device}'").into(),
+    match manager.get_firmware(&device).await {
+        Ok(fw) => (
+            [(CONTENT_TYPE, "application/octet-stream")],
+            fw.binary.clone(),
         )
+            .into_response(),
+        Err(error) => firmware_error(&device, error),
     }
 }
 

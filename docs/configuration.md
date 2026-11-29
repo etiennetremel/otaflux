@@ -9,7 +9,7 @@ variables take precedence when both are provided.
 
 | Flag | Environment Variable | Description |
 |------|---------------------|-------------|
-| `--registry-url` | `REGISTRY_URL` | OCI registry URL (e.g., `https://registry.example.com`) |
+| `--registry-url` | `REGISTRY_URL` | OCI registry host with optional port (e.g., `registry.example.com:443`) or URL without a path (e.g., `https://registry.example.com`). Use `--registry-insecure` for HTTP. An `http://` URL without `--registry-insecure`, or an `https://` URL with it, is rejected at startup. |
 | `--repository-prefix` | `REPOSITORY_PREFIX` | Repository prefix for firmware images (e.g., `my-project/`) |
 | `--registry-username` | `REGISTRY_USERNAME` | Registry authentication username |
 | `--registry-password` | `REGISTRY_PASSWORD` | Registry authentication password |
@@ -24,6 +24,7 @@ variables take precedence when both are provided.
 | `--metrics-listen-addr` | `METRICS_LISTEN_ADDR` | Metrics server bind address | `0.0.0.0:9090` |
 | `--log-level` | `LOG_LEVEL` | Log verbosity (trace, debug, info, warn, error) | `info` |
 | `--cache-size` | `CACHE_SIZE` | Maximum number of firmware entries to cache (LRU eviction) | `100` |
+| `--webhook-secret` | `WEBHOOK_SECRET` | Exact `Authorization` header value required on `/webhooks/harbor` (Harbor's "Auth Header"). Unset means webhooks are unauthenticated. | - |
 
 ### MQTT Options
 
@@ -138,8 +139,9 @@ Returns the latest firmware version, CRC32 checksum, and size for the specified 
 | Response Code | Description |
 |---------------|-------------|
 | `200 OK` | Firmware found |
-| `400 Bad Request` | Missing `device` query parameter |
+| `400 Bad Request` | Missing or invalid `device` query parameter |
 | `404 Not Found` | No firmware available for device |
+| `502 Bad Gateway` | Registry fetch or signature verification failed |
 
 **Example:**
 
@@ -177,8 +179,9 @@ Downloads the firmware binary for the specified device.
 | Response Code | Description |
 |---------------|-------------|
 | `200 OK` | Firmware binary returned |
-| `400 Bad Request` | Missing `device` query parameter |
+| `400 Bad Request` | Missing or invalid `device` query parameter |
 | `404 Not Found` | No firmware available for device |
+| `502 Bad Gateway` | Registry fetch or signature verification failed |
 
 **Example:**
 
@@ -197,14 +200,19 @@ POST /webhooks/harbor
 ```
 
 Receives webhook events from Harbor registry. When a `PUSH_ARTIFACT` event is
-received, OtaFlux fetches the new firmware and publishes an MQTT notification
-(if configured).
+received, OtaFlux acknowledges it, then fetches the new firmware and publishes an
+MQTT notification (if configured) in the background.
+
+**Request Headers:** `Authorization: <WEBHOOK_SECRET>` when `--webhook-secret` is set
 
 **Request Body:** Harbor webhook payload (JSON)
 
 | Response Code | Description |
 |---------------|-------------|
-| `200 OK` | Webhook processed |
+| `200 OK` | Webhook accepted |
+| `400 Bad Request` | Invalid payload |
+| `401 Unauthorized` | Missing or invalid `Authorization` header |
+| `503 Service Unavailable` | Webhook queue full or shutting down; retry later |
 
 See [Harbor Webhooks](webhooks.md) for detailed setup instructions.
 
@@ -257,6 +265,15 @@ Tags must follow the semver format:
 - `1.0.0`
 - `v1.0.0`
 - `1.2.3-beta.1`
-- `2.0.0-rc.1+build.123`
+- `2.0.0-rc.1`
 
-Non-semver tags (e.g., `latest`, `dev`, `main`) are ignored.
+Non-semver tags (e.g., `latest`, `dev`, `main`) are ignored. OCI tags do not allow
+the `+` character used for semver build metadata.
+
+If two tags resolve to the same version (e.g., `1.0.0` and `v1.0.0`), the tag without
+the `v` prefix is used.
+
+> **Warning**: Pre-release tags take part in version selection using semver ordering.
+> `2.0.0-rc.1` is newer than `1.9.0` (but older than `2.0.0`), so pushing it serves
+> the release candidate to every device using that repository. Push pre-releases to a
+> separate repository (device ID) if they must not reach the whole fleet.

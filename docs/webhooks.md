@@ -46,7 +46,7 @@ sequenceDiagram
 | **Notify Type** | HTTP |
 | **Event Type** | Artifact pushed |
 | **Endpoint URL** | `http://otaflux:8080/webhooks/harbor` |
-| **Auth Header** | *(optional, see Security section)* |
+| **Auth Header** | Value of `WEBHOOK_SECRET` (see Security section) |
 | **Verify Remote Certificate** | Enable if using HTTPS |
 
 ### Step 3: Test the Webhook
@@ -90,8 +90,8 @@ OtaFlux expects the standard Harbor webhook format for `PUSH_ARTIFACT` events:
 | `type` | Event type (only `PUSH_ARTIFACT` is processed) |
 | `occur_at` | Unix timestamp of the event |
 | `operator` | User who triggered the push |
-| `event_data.resources[].tag` | Image tag (used for version) |
-| `event_data.resources[].digest` | Image digest for verification |
+| `event_data.resources[].tag` | Pushed image tag; OtaFlux selects the latest version from the registry instead |
+| `event_data.resources[].digest` | Pushed image digest; OtaFlux verifies the selected registry manifest, not the webhook digest |
 | `event_data.repository.name` | Device/repository name |
 | `event_data.repository.namespace` | Project namespace |
 
@@ -106,19 +106,30 @@ OtaFlux expects the standard Harbor webhook format for `PUSH_ARTIFACT` events:
 
 When OtaFlux receives a `PUSH_ARTIFACT` webhook:
 
-1. **Parse payload** - Extract repository name and tag
-2. **Fetch firmware** - Pull the latest image from the registry
-3. **Verify signature** - If Cosign is configured, verify the signature
-4. **Cache firmware** - Store binary with CRC32 and metadata
-5. **Publish notification** - Send MQTT message (if configured)
-6. **Return 200 OK** - Acknowledge the webhook
+1. **Authenticate** - If `WEBHOOK_SECRET` is set, reject requests whose
+   `Authorization` header does not match with `401 Unauthorized`
+2. **Parse payload** - Extract the repository name and ignore events with no resources
+3. **Queue the push** - Return `200 OK` once queued. Return `503 Service Unavailable`
+   if the queue is full so Harbor can retry. Up to 4 devices are processed concurrently,
+   one push at a time per device. Pushes received while a device is busy collapse into a
+   single follow-up refresh when the worker can read them from the queue. On shutdown
+   (Ctrl+C or SIGTERM), new pushes are rejected and accepted jobs share a 20s deadline
+   with active HTTP requests.
+4. **Fetch firmware** - Start a new registry refresh. It does not reuse a refresh
+   that was already running, which may have listed tags before the push
+5. **Verify signature** - If Cosign is configured, verify the signature
+6. **Cache firmware** - Store binary with CRC32 and metadata
+7. **Publish notification** - Send MQTT message (if configured)
 
 ## Security
 
 ### Harbor Authentication Headers
 
-Harbor supports custom authentication headers. Configure them in Harbor's
-webhook settings and validate them in your reverse proxy.
+Set `--webhook-secret` / `WEBHOOK_SECRET` (Helm: `otaflux.webhookSecret`) and put
+the same value in the webhook's **Auth Header** field in Harbor. Harbor sends it as
+the `Authorization` header, and OtaFlux rejects requests where it does not match
+exactly. Without a secret, anyone who can reach the endpoint can trigger registry
+refreshes and MQTT notifications, and OtaFlux logs a warning at startup.
 
 ### TLS/HTTPS
 
@@ -142,9 +153,11 @@ Always use HTTPS in production:
 
 | Scenario | Log Message | Response |
 |----------|-------------|----------|
-| Successful processing | `Successfully published firmware notification` | 200 OK |
-| Firmware fetch failed | `Failed to get firmware for device` | 200 OK (logged) |
-| MQTT not configured | `No notifier configured` | 200 OK (logged) |
+| Successful processing | `Queued firmware notification` | 200 OK |
+| Missing or invalid `Authorization` | `Rejected Harbor webhook ...` | 401 Unauthorized |
+| Firmware fetch failed | `Failed to get firmware` | 200 OK (logged after the response) |
+| MQTT not configured | — | 200 OK |
+| Webhook queue unavailable | `Harbor webhook queue is unavailable` | 503 Service Unavailable |
 | Invalid payload | `Failed to parse webhook` | 400 Bad Request |
 
 > **Note**: OtaFlux returns 200 OK even for some errors to prevent Harbor from
@@ -157,6 +170,7 @@ Send a test webhook using curl:
 ```bash
 curl -X POST http://localhost:8080/webhooks/harbor \
   -H "Content-Type: application/json" \
+  -H "Authorization: $WEBHOOK_SECRET" \
   -d '{
     "type": "PUSH_ARTIFACT",
     "occur_at": 1704067200,

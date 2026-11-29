@@ -11,10 +11,11 @@ use oci_client::{
 use serde::Deserialize;
 use sigstore::cosign::client::Client as CosignClient;
 use sigstore::cosign::CosignCapabilities;
-use std::fs;
+use std::{fs, time::Duration};
 use tracing::{debug, error, info, instrument};
 
 const COSIGN_SIGNATURE_ANNOTATION: &str = "dev.cosignproject.cosign/signature";
+const REGISTRY_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize, Debug)]
 struct CosignSignedPayload {
@@ -33,17 +34,6 @@ struct ImageSection {
     docker_manifest_digest: String,
 }
 
-/// Result of fetching a firmware blob from the registry.
-#[derive(Debug)]
-pub struct FetchBlobResult {
-    /// The raw firmware binary data.
-    pub data: Vec<u8>,
-    /// The manifest digest (e.g., "sha256:abc123...") that uniquely identifies
-    /// the artifact version. Used for cache invalidation when an artifact is
-    /// rebuilt with the same semver tag.
-    pub manifest_digest: String,
-}
-
 #[derive(Clone)]
 pub struct RegistryClient {
     client: Client,
@@ -57,7 +47,7 @@ impl RegistryClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the cosign public key file cannot be read.
+    /// Returns an error if the repository base is invalid or the Cosign public key cannot be read.
     pub fn new(
         registry: String,
         username: String,
@@ -71,6 +61,8 @@ impl RegistryClient {
             } else {
                 ClientProtocol::Https
             },
+            connect_timeout: Some(REGISTRY_IO_TIMEOUT),
+            read_timeout: Some(REGISTRY_IO_TIMEOUT),
             ..Default::default()
         };
 
@@ -88,77 +80,49 @@ impl RegistryClient {
             info!("Cosign signature verification enabled");
         }
 
-        Ok(RegistryClient {
+        let client = Self {
             client,
             auth,
             registry,
             cosign_pub_key,
-        })
+        };
+        client.image_path("otaflux", "latest")?;
+        Ok(client)
     }
 
-    /// Fetches all available tags for a given repository from the registry.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the registry request fails or the image path is invalid.
-    #[instrument(skip(self), fields(repository = %repository))]
-    pub async fn fetch_tags(&self, repository: &str) -> Result<Vec<String>> {
-        let image_ref = self.image_path(repository, None)?;
-        debug!("Fetching tags for image repository");
-
-        let tags_response = self
+    pub(crate) async fn fetch_tags(&self, image_ref: &Reference) -> Result<Vec<String>> {
+        Ok(self
             .client
-            .list_tags(&image_ref, &self.auth, None, None)
-            .await?;
-
-        Ok(tags_response.tags)
+            .list_tags(image_ref, &self.auth, None, None)
+            .await?
+            .tags)
     }
 
-    /// Fetches the manifest digest for a given repository and tag without downloading the blob.
-    ///
-    /// This is a lightweight operation used to check if the cached firmware is still valid
-    /// by comparing digests.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the manifest cannot be pulled from the registry.
-    #[instrument(skip(self), fields(repository = %repository, tag = %tag))]
-    pub async fn fetch_manifest_digest(&self, repository: &str, tag: &str) -> Result<String> {
-        let image_ref = self.image_path(repository, Some(tag))?;
-        let (_, digest) = self.client.pull_manifest(&image_ref, &self.auth).await?;
-        Ok(digest)
+    pub(crate) async fn fetch_manifest(
+        &self,
+        image_ref: &Reference,
+    ) -> Result<(OciManifest, String)> {
+        Ok(self.client.pull_manifest(image_ref, &self.auth).await?)
     }
 
-    /// Fetches a firmware blob from the registry for a given repository and tag.
-    ///
-    /// If cosign verification is enabled, validates the artifact signature before returning.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - The manifest cannot be pulled
-    /// - Cosign signature verification fails (when enabled)
-    /// - The blob cannot be fetched
-    #[instrument(skip(self), fields(repository = %repository, tag = %tag))]
-    pub async fn fetch_blob(&self, repository: &str, tag: &str) -> Result<FetchBlobResult> {
-        let artifact_image_ref = self.image_path(repository, Some(tag))?;
-        let (_artifact_manifest, artifact_manifest_digest) = self
-            .client
-            .pull_manifest(&artifact_image_ref, &self.auth)
-            .await?;
-
-        let artifact_manifest_digest_str = artifact_manifest_digest.clone();
-
+    /// Downloads the blob from the same manifest used for signature and cache checks.
+    #[instrument(skip(self, manifest), fields(image = %artifact_image_ref))]
+    pub(crate) async fn fetch_blob(
+        &self,
+        artifact_image_ref: &Reference,
+        manifest: OciManifest,
+        manifest_digest: &str,
+    ) -> Result<Vec<u8>> {
         if self.cosign_pub_key.is_some() {
             debug!("Verifying cosign signature");
-            let signature_lookup_digest = artifact_manifest_digest_str
-                .strip_prefix("sha256:")
-                .unwrap_or(&artifact_manifest_digest_str);
-            let signature_tag = format!("sha256-{signature_lookup_digest}.sig");
-
-            let (cosign_payload_bytes, signature_base64) = self
-                .fetch_cosign_signature_data(repository, &signature_tag)
-                .await?;
+            let signature_tag = format!("{}.sig", manifest_digest.replace(':', "-"));
+            let signature_ref = Reference::with_tag(
+                artifact_image_ref.registry().to_owned(),
+                artifact_image_ref.repository().to_owned(),
+                signature_tag,
+            );
+            let (cosign_payload_bytes, signature_base64) =
+                self.fetch_cosign_signature_data(&signature_ref).await?;
 
             debug!(
                 signature_len = signature_base64.len(),
@@ -177,44 +141,27 @@ impl RegistryClient {
                     )
                 })?;
 
-            if cosign_payload.critical.image.docker_manifest_digest != artifact_manifest_digest_str
-            {
+            if cosign_payload.critical.image.docker_manifest_digest != manifest_digest {
                 return Err(anyhow!(
                     "Cosign signature payload verification failed for artifact {}: \
                 digest mismatch. Expected '{}', got '{}' in payload.",
                     artifact_image_ref,
-                    artifact_manifest_digest_str,
+                    manifest_digest,
                     cosign_payload.critical.image.docker_manifest_digest
                 ));
             }
             info!("Cosign payload verified and matches artifact digest");
         }
 
-        let data = self
-            .fetch_layer_blob(&artifact_image_ref, repository)
-            .await?;
-
-        Ok(FetchBlobResult {
-            data,
-            manifest_digest: artifact_manifest_digest_str,
-        })
+        self.fetch_layer_blob(artifact_image_ref, manifest).await
     }
 
-    /// Fetches the cosign signature data for a given repository and signature tag.
-    ///
-    /// Returns a tuple of (signature payload bytes, base64-encoded signature string).
-    /// The payload is typically a JSON document (Simple Signing format).
+    /// Returns the signature payload and its base64-encoded signature.
     async fn fetch_cosign_signature_data(
         &self,
-        repository: &str,
-        signature_tag: &str,
+        signature_image_ref: &Reference,
     ) -> Result<(Vec<u8>, String)> {
-        let signature_image_ref = self.image_path(repository, Some(signature_tag))?;
-
-        let (manifest, _) = self
-            .client
-            .pull_manifest(&signature_image_ref, &self.auth)
-            .await?;
+        let (manifest, _) = self.fetch_manifest(signature_image_ref).await?;
 
         let OciManifest::Image(signature_image_manifest) = manifest else {
             return Err(anyhow!(
@@ -242,7 +189,7 @@ impl RegistryClient {
         let mut signature_payload_bytes = Vec::new();
         self.client
             .pull_blob(
-                &signature_image_ref,
+                signature_image_ref,
                 signature_payload_layer,
                 &mut signature_payload_bytes,
             )
@@ -261,11 +208,9 @@ impl RegistryClient {
     async fn fetch_layer_blob(
         &self,
         image_ref: &Reference,
-        repository_name_for_error: &str,
+        manifest: OciManifest,
     ) -> Result<Vec<u8>> {
         debug!(image = %image_ref, "Fetching artifact blob");
-
-        let (manifest, _) = self.client.pull_manifest(image_ref, &self.auth).await?;
 
         let image_manifest = match manifest {
             ImageIndex(index) => {
@@ -274,15 +219,16 @@ impl RegistryClient {
                     .first()
                     .ok_or_else(|| anyhow!("Image index for {image_ref} is empty"))?;
 
-                let platform_specific_image_ref = self.image_path(
-                    repository_name_for_error,
-                    Some(&first_manifest_descriptor.digest),
-                )?;
-
-                let (resolved_manifest, _resolved_digest) = self
-                    .client
-                    .pull_manifest(&platform_specific_image_ref, &self.auth)
-                    .await?;
+                let platform_specific_image_ref: Reference = format!(
+                    "{}/{}@{}",
+                    image_ref.registry(),
+                    image_ref.repository(),
+                    first_manifest_descriptor.digest
+                )
+                .parse()
+                .context("Invalid child manifest digest")?;
+                let (resolved_manifest, _) =
+                    self.fetch_manifest(&platform_specific_image_ref).await?;
 
                 match resolved_manifest {
                     OciManifest::Image(m) => m,
@@ -319,13 +265,8 @@ impl RegistryClient {
     }
 
     /// Constructs a full OCI image reference string (e.g., "registry/repository:tag").
-    fn image_path(&self, repository: &str, tag: Option<&str>) -> Result<Reference> {
-        let reference_string = if let Some(tag_str) = tag {
-            format!("{}/{}:{}", self.registry, repository, tag_str)
-        } else {
-            format!("{}/{}", self.registry, repository)
-        };
-
+    pub(crate) fn image_path(&self, repository: &str, tag: &str) -> Result<Reference> {
+        let reference_string = format!("{}/{repository}:{tag}", self.registry);
         reference_string
             .parse()
             .with_context(|| format!("Invalid image reference: {reference_string}"))

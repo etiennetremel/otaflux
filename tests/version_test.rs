@@ -81,7 +81,7 @@ async fn test_selects_highest_semver_tag() {
     // Add multiple versions - the highest (2.1.0) should be selected
     let fw_100 = TestFirmware::new("device-multi", "1.0.0", b"old firmware v1.0.0");
     let fw_150 = TestFirmware::new("device-multi", "1.5.0", b"firmware v1.5.0");
-    let fw_210 = TestFirmware::new("device-multi", "2.1.0", b"latest firmware v2.1.0");
+    let fw_210 = TestFirmware::new("device-multi", "v2.1.0", b"latest firmware v2.1.0");
     let fw_200 = TestFirmware::new("device-multi", "2.0.0", b"firmware v2.0.0");
 
     let registry = MockRegistryBuilder::new()

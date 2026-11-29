@@ -59,8 +59,8 @@ OtaFlux uses an LRU (Least Recently Used) cache to store firmware binaries in me
 - **Cache key**: Device ID (repository name)
 - **Cache value**: Firmware binary, version, CRC32, and size
 
-On cache miss, OtaFlux fetches the firmware from the OCI registry and stores it in the cache.
-Subsequent requests for the same device are served from cache until evicted.
+OtaFlux resolves the current registry manifest on each refresh. It downloads the
+binary only if the cache does not contain the selected version and manifest digest.
 
 ### Cache Invalidation
 
@@ -75,5 +75,5 @@ This ensures devices receive the latest binary even when the version number does
 
 - **Thread-safe cache**: Protected by `parking_lot::Mutex` for fast, non-poisoning locks
 - **Async I/O**: All registry and MQTT operations use Tokio async runtime
-- **Graceful shutdown**: Ctrl+C triggers coordinated shutdown of all servers
-- **Thundering herd protection**: Concurrent requests for the same device trigger only one registry fetch while others wait
+- **Graceful shutdown**: Ctrl+C or SIGTERM triggers coordinated shutdown of all servers. HTTP requests and accepted webhook jobs share a 20s deadline, then MQTT gets up to 2s to flush
+- **Shared refreshes**: Concurrent requests for the same device share one registry refresh and its result, even if the first request disconnects. Push webhooks always start a new refresh, and later requests join it

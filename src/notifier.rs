@@ -57,6 +57,10 @@ impl Notifier {
         ))
     }
 
+    pub(crate) async fn disconnect(&self) -> Result<(), rumqttc::ClientError> {
+        self.client.disconnect().await
+    }
+
     /// Publishes a payload to the MQTT topic for a specific device.
     ///
     /// # Errors

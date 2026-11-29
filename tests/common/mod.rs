@@ -28,6 +28,16 @@ fn sha256_digest(bytes: &[u8]) -> String {
     digest
 }
 
+const IMAGE_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const IMAGE_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+
+fn manifest_response(media_type: &str, body: Vec<u8>) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("Content-Type", media_type)
+        .insert_header("Docker-Content-Digest", sha256_digest(&body))
+        .set_body_bytes(body)
+}
+
 /// Represents a firmware artifact for testing.
 #[derive(Clone)]
 pub struct TestFirmware {
@@ -45,6 +55,24 @@ impl TestFirmware {
             bytes: bytes.to_vec(),
             digest: sha256_digest(bytes),
         }
+    }
+
+    fn manifest(&self) -> Vec<u8> {
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": IMAGE_MANIFEST,
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": "sha256:configdigest",
+                "size": 100
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": self.digest.clone(),
+                "size": self.bytes.len()
+            }]
+        });
+        serde_json::to_vec(&manifest).expect("serialize manifest")
     }
 }
 
@@ -71,40 +99,52 @@ impl MockRegistryBuilder {
     }
 
     /// Adds a firmware artifact for a device with the given tag.
-    pub async fn with_firmware(mut self, firmware: TestFirmware) -> Self {
+    pub async fn with_firmware(self, firmware: TestFirmware) -> Self {
+        self.with_manifest(firmware, false).await
+    }
+
+    /// Adds a tagged image index pointing to a firmware manifest by digest.
+    pub async fn with_indexed_firmware(self, firmware: TestFirmware) -> Self {
+        self.with_manifest(firmware, true).await
+    }
+
+    async fn with_manifest(mut self, firmware: TestFirmware, indexed: bool) -> Self {
         let device_id = firmware.device_id.clone();
+        let manifest = firmware.manifest();
+        let tagged_manifest = Mock::given(method("GET"))
+            .and(path(format!("/v2/{device_id}/manifests/{}", firmware.tag)));
 
-        let manifest = serde_json::json!({
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {
-                "mediaType": "application/vnd.oci.image.config.v1+json",
-                "digest": "sha256:configdigest",
-                "size": 100
-            },
-            "layers": [{
-                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-                "digest": firmware.digest.clone(),
-                "size": firmware.bytes.len()
-            }]
-        });
-
-        let manifest_bytes = serde_json::to_vec(&manifest).expect("serialize manifest");
-        let manifest_digest = sha256_digest(&manifest_bytes);
-
-        Mock::given(method("GET"))
-            .and(path(format!(
-                "/v2/{}/manifests/{}",
-                device_id, firmware.tag
-            )))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("Content-Type", "application/vnd.oci.image.manifest.v1+json")
-                    .insert_header("Docker-Content-Digest", manifest_digest)
-                    .set_body_bytes(manifest_bytes),
-            )
-            .mount(&self.server)
-            .await;
+        if indexed {
+            let digest = sha256_digest(&manifest);
+            let index = serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": IMAGE_INDEX,
+                "manifests": [{
+                    "mediaType": IMAGE_MANIFEST,
+                    "digest": digest,
+                    "size": manifest.len()
+                }]
+            });
+            tagged_manifest
+                .respond_with(manifest_response(
+                    IMAGE_INDEX,
+                    serde_json::to_vec(&index).unwrap(),
+                ))
+                .expect(1)
+                .mount(&self.server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/{device_id}/manifests/{digest}")))
+                .respond_with(manifest_response(IMAGE_MANIFEST, manifest))
+                .expect(1)
+                .mount(&self.server)
+                .await;
+        } else {
+            tagged_manifest
+                .respond_with(manifest_response(IMAGE_MANIFEST, manifest))
+                .mount(&self.server)
+                .await;
+        }
 
         Mock::given(method("GET"))
             .and(path(format!("/v2/{}/blobs/{}", device_id, firmware.digest)))
@@ -134,35 +174,9 @@ impl MockRegistryBuilder {
     ) -> Self {
         let device_id = firmware.device_id.clone();
 
-        let manifest = serde_json::json!({
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {
-                "mediaType": "application/vnd.oci.image.config.v1+json",
-                "digest": "sha256:configdigest",
-                "size": 100
-            },
-            "layers": [{
-                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-                "digest": firmware.digest.clone(),
-                "size": firmware.bytes.len()
-            }]
-        });
-
-        let manifest_bytes = serde_json::to_vec(&manifest).expect("serialize manifest");
-        let manifest_digest = sha256_digest(&manifest_bytes);
-
         Mock::given(method("GET"))
-            .and(path(format!(
-                "/v2/{}/manifests/{}",
-                device_id, firmware.tag
-            )))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("Content-Type", "application/vnd.oci.image.manifest.v1+json")
-                    .insert_header("Docker-Content-Digest", manifest_digest)
-                    .set_body_bytes(manifest_bytes),
-            )
+            .and(path(format!("/v2/{device_id}/manifests/{}", firmware.tag)))
+            .respond_with(manifest_response(IMAGE_MANIFEST, firmware.manifest()))
             .mount(&self.server)
             .await;
 
@@ -214,6 +228,22 @@ pub struct MockRegistry {
 }
 
 impl MockRegistry {
+    /// Returns the underlying mock server to mount test-specific responses.
+    #[allow(dead_code)]
+    pub fn server(&self) -> &MockServer {
+        &self.server
+    }
+
+    pub async fn request_count(&self, path: &str) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .expect("request recording enabled")
+            .iter()
+            .filter(|request| request.url.path() == path)
+            .count()
+    }
+
     /// Returns the host:port string for the mock registry.
     pub fn host_port(&self) -> String {
         self.server
@@ -241,7 +271,22 @@ impl MockRegistry {
 
 /// Creates a test app router without MQTT notifier.
 pub fn create_app(fm: Arc<FirmwareManager>) -> axum::Router {
-    api_router(fm, None)
+    let (router, worker) = api_router(fm, None, None, tokio_util::sync::CancellationToken::new());
+    tokio::spawn(worker);
+    router
+}
+
+/// Creates a test app router that requires `secret` in the webhook `Authorization` header.
+#[allow(dead_code)]
+pub fn create_app_with_webhook_secret(fm: Arc<FirmwareManager>, secret: &str) -> axum::Router {
+    let (router, worker) = api_router(
+        fm,
+        None,
+        Some(secret.to_owned()),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    tokio::spawn(worker);
+    router
 }
 
 /// Creates a test app router with MQTT notifier.
@@ -269,7 +314,14 @@ pub fn create_app_with_mqtt(
         }
     });
 
-    (api_router(fm, Some(notifier)), handle)
+    let (router, worker) = api_router(
+        fm,
+        Some(notifier),
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    );
+    tokio::spawn(worker);
+    (router, handle)
 }
 
 /// Extracts response body as string.
