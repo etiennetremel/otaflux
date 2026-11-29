@@ -165,7 +165,21 @@ Always use HTTPS in production:
 
 ## Testing
 
-Send a test webhook using curl:
+Run the **Harbor E2E** workflow manually in GitHub Actions, or run locally:
+
+```bash
+bash tests/harbor/run.sh
+```
+
+The runner needs Docker with Compose 2.24.4 or newer and `jq`. It uses a pinned
+ORAS image, so no local ORAS install is needed. Harbor uses Linux amd64 images
+and reserves local port `1514` for its logger, so stop any other Harbor instance
+first. The test pushes to a private Harbor project,
+checks the MQTT notification before any firmware request, and compares the
+firmware download with the original bytes. It tears down the temporary stack
+on exit. This test is separate from `cargo test`.
+
+For a quick check without Harbor, send a test webhook using curl:
 
 ```bash
 curl -X POST http://localhost:8080/webhooks/harbor \
