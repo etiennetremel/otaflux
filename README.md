@@ -90,6 +90,7 @@ curl -o firmware.bin 'localhost:8080/firmware?device=my-device'
 | [MQTT Notifications](docs/mqtt.md) | Push-based update notifications via MQTT |
 | [Harbor Webhooks](docs/webhooks.md) | Webhook integration for Harbor registry |
 | [Cosign Verification](docs/cosign.md) | Firmware signing and verification |
+| [Contributing](CONTRIBUTING.md) | Commit, PR, and testing guidelines |
 
 ## Deployment
 
