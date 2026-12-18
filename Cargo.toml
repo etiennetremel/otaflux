@@ -25,13 +25,13 @@ axum = { version = "0.8", features = ["json", "macros"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tower-http = { version = "0.7", features = ["trace"] }
-metrics = { version = "0.24", default-features = false }
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics = { version = "0.25", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 semver = "1.0.28"
 tracing = "0.1.44"
 anyhow = "1.0.105"
-oci-client = "0.18.0"
+oci-client = "0.20.0"
 rumqttc = { version = "0.25.1", features = ["url"] }
 clap = { version = "4.6", default-features = false, features = [
   "color",
@@ -43,7 +43,7 @@ clap = { version = "4.6", default-features = false, features = [
   "suggestions",
   "usage",
 ] }
-sigstore = { version = "0.15", features = ["cosign"] }
+sigstore = { version = "0.16", features = ["cosign"] }
 
 [dependencies.reqwest]
 version = "0.13"
@@ -51,8 +51,8 @@ features = ["json", "native-tls-vendored"]
 
 [dev-dependencies]
 # shortcut: testcontainers-modules 0.15 requires 0.27, upgrade them together.
-testcontainers = "0.27.3"
-testcontainers-modules = { version = "0.15.0", features = ["mosquitto"] }
+testcontainers = "0.29.0"
+testcontainers-modules = { version = "0.16.0", features = ["mosquitto"] }
 tokio = { version = "1.54.1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 wiremock = "0.6"
